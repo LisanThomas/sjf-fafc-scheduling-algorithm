@@ -56,28 +56,61 @@ def find_largest(servers):
     largest = max(servers, key=lambda s: int(s[4]))
     return largest[0], int(largest[1])
 
-def schedule_loop(sock, largest_type, largest_id):
-    while True:
-        send(sock, "REDY")
-        message = receive_line()
-        print(f"Loop received: {message}")
+def find_best_server(job_cores, job_mem, job_disk, servers):
+    best_server = None
+    min_excess = float('inf')
+    
+    for s in servers:
+        server_cores = int(s[4])
+        server_mem = int(s[5])
+        server_disk = int(s[6])
 
+        if server_cores >= job_cores and server_mem >= job_mem and server_disk >= job_disk:
+            excess = server_cores - job_cores
+            if excess < min_excess:
+                min_excess = excess
+                best_server = (s[0], int(s[1]))
+
+    if best_server:
+        return best_server
+    else:
+        # Return largest server 
+        return find_largest(servers)
+
+def schedule_loop(sock, servers):
+    send(sock, "REDY") 
+
+    while True:
+        message = receive_line()
         if message == "NONE":
             break
 
         parts = message.split()
-        if parts[0] == "JOBN":
+        code = parts[0]
+
+        if code == "JOBN":
             job_id = parts[1]
-            print(f"SCHEDULING job {job_id} to {largest_type} {largest_id}")
-            send(sock, f"SCHD {job_id} {largest_type} {largest_id}")
+            cores_required = int(parts[2])
+            mem_required = int(parts[3])
+            disk_required = int(parts[4])
+
+            best_server = find_best_server(cores_required, mem_required, disk_required, servers)
+            server_type, server_id = best_server
+
+            send(sock, f"SCHD {job_id} {server_type} {server_id}")
             ack = receive_line()
-            print(f"SCHD result: {ack}")
             if ack != "OK":
-                raise RuntimeError(f"SCHD failed, got '{ack}'")
-        elif parts[0] == "JCPL":
-            continue
+                print(f"Error: {ack}")
+            
+            send(sock, "REDY")
+
+        elif code == "JCPL":
+            send(sock, "REDY")
+
         else:
-            print(f"Got unexpected message: {message}")
+            print(f"Unknown message: {message}")
+
+
 
 def quit_client(sock):
     send(sock, "QUIT")
@@ -95,11 +128,10 @@ if __name__ == "__main__":
     handshake(sock)
 
     servers = get_all_servers(sock)
-    largest_type, largest_id = find_largest(servers)
     if VERBOSE:
-        print(f"Using largest server: {largest_id} (ID {largest_id})\n")
+        print(f"Scheduling loop...\n")
 
-    schedule_loop(sock, largest_type, largest_id)
+    schedule_loop(sock, servers)
 
     quit_client(sock)
 
