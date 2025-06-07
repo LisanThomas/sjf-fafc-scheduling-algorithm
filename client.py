@@ -6,6 +6,11 @@ HOST = "localhost"
 AUTH_NAME = "Lisan Thomas"         
 VERBOSE = True
 
+DEFAULT_SOCKET_TIMEOUT = 10.0
+SHORT_JOB_THRESHOLD = 200
+MEDIUM_JOB_THRESHOLD = 1000
+AVAILABLE_TIME_WINDOW = 100
+
 def send(sock: socket.socket, message: str):
     if VERBOSE:
         print(f" {message}")
@@ -101,7 +106,6 @@ def get_available_servers(sock, cores, memory, disk):
     return available_servers
 
 def find_first_capable(servers, cores, memory, disk):
-    """Find first capable server from the server list"""
     for server in servers:
         server_type = server[0]
         server_id = int(server[1])
@@ -111,28 +115,42 @@ def find_first_capable(servers, cores, memory, disk):
         
         if server_cores >= cores and server_memory >= memory and server_disk >= disk:
             return server_type, server_id
-    
-    # No capable server found
+ 
     return None, None
 
-def find_best_server(sock, cores, memory, disk, servers):
-    """Find the best server using FAFC algorithm"""
+def find_best_server(sock, cores, memory, disk, servers, runtime):
     # Get available servers for current job
     available = get_available_servers(sock, cores, memory, disk)
     
-    if available:
-        # Choose the first available server
-        chosen = available[0]
-        return chosen['type'], chosen['id']
+    if not available:
+        # If no servers are available, choose first capable
+        server_type, server_id = find_first_capable(servers, cores, memory, disk)
+        if server_type is not None:
+            return server_type, server_id
+        return find_largest(servers)
     
-    # No available servers, so pick the first capable server from the list
-    server_type, server_id = find_first_capable(servers, cores, memory, disk)
+    # Handle short jobs for turnaround time minimization
+    if runtime < SHORT_JOB_THRESHOLD:
+        # Find immediate available servers
+        idle_servers = [s for s in available if s['state'] == 'idle' and 
+                       (s['available_time'] <= 0 or s['available_time'] == -1)]
+        
+        if idle_servers:
+            # Use idle server for short jobs to minimize execution time
+            idle_servers.sort(key=lambda s: -s['cores'])
+            return idle_servers[0]['type'], idle_servers[0]['id']
     
-    if server_type is not None:
-        return server_type, server_id
+    # Handle medium jobs to optimize resource utilization
+    if runtime < MEDIUM_JOB_THRESHOLD:
+        # Find idle servers or fastest available server
+        immediate = [s for s in available if s['available_time'] <= AVAILABLE_TIME_WINDOW]
+        if immediate:
+            # Choose the most immediate and smallest server
+            immediate.sort(key=lambda s: (s['cores'], s['available_time']))
+            return immediate[0]['type'], immediate[0]['id']
     
-    # No capable servers available, use largest server at last
-    return find_largest(servers)
+    # If no immediate servers are available, pick the first available
+    return available[0]['type'], available[0]['id']
 
 def schedule_loop(sock, servers):
     send(sock, "REDY")
@@ -141,7 +159,6 @@ def schedule_loop(sock, servers):
         message = receive_line()
         
         if not message:
-            # Empty message
             print("Warning: Received empty message")
             break
             
@@ -164,11 +181,11 @@ def schedule_loop(sock, servers):
             runtime = int(parts[6])
             
             if VERBOSE:
-                print(f"Job {job_id}: cores={cores}, mem={memory}, disk={disk}")
+                print(f"Job {job_id}: cores={cores}, mem={memory}, disk={disk}, runtime={runtime}")
 
-            # Find the best server 
+            # Find the best server
             server_type, server_id = find_best_server(
-                sock, cores, memory, disk, servers
+                sock, cores, memory, disk, servers, runtime
             )
             
             if VERBOSE:
@@ -179,7 +196,6 @@ def schedule_loop(sock, servers):
             response = receive_line()
             
             if response == ".":
-                # Server rejected the scheduling
                 print(f"Error: Server is unable to schedule job {job_id} to {server_type} {server_id}")
             elif response != "OK":
                 print(f"Unexpected response '{response}' for job {job_id}")
@@ -187,16 +203,13 @@ def schedule_loop(sock, servers):
             send(sock, "REDY")
 
         elif code == "JCPL":
-            # Job completion ack
             send(sock, "REDY")
             
         elif code == "ERR":
-            # Handle error messages
             print(f"Received error: {message}")
             send(sock, "REDY")
 
         else:
-            # Handle any other message 
             print(f"Unknown message type: {message}")
             send(sock, "REDY")
 
@@ -211,7 +224,7 @@ def quit_client(sock):
 
 if __name__ == "__main__":
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(10.0)
+    sock.settimeout(DEFAULT_SOCKET_TIMEOUT)
     sock.connect((HOST, PORT))
     sock_file = sock.makefile('r')  
 
