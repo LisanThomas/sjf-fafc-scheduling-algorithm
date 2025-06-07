@@ -232,7 +232,6 @@ if __name__ == "__main__":
 
     servers = get_all_servers(sock)
     if VERBOSE:
-        print(f"\nServer Configuration:")
         for i, s in enumerate(servers):
             print(f"  [{i}] {s[0]} {s[1]}: cores={s[4]}, memory={s[5]}, disk={s[6]}")
         print(f"\nScheduling...\n")
