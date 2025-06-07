@@ -1,10 +1,10 @@
 import socket
 
 BUF_SIZE = 8192
-PORT = 58493 # Change this if using university servers  
+PORT = 58493
 HOST = "localhost"     
 AUTH_NAME = "Lisan Thomas"         
-VERBOSE = True # Controls printing sent and received messages to the terminal, change to False to disable
+VERBOSE = True
 
 def send(sock: socket.socket, message: str):
     if VERBOSE:
@@ -53,198 +53,165 @@ def get_all_servers(sock):
     return servers
 
 def find_largest(servers):
-    largest = max(servers, key=lambda s: int(s[4]))
+    largest = max(servers, key=lambda server: int(server[4]))
     return largest[0], int(largest[1])
 
-server_costs = {'tiny': 0.5, 'small': 1, 'medium': 2, 'large': 4, 'xlarge': 8}
-SHORT_THRESHOLD = 200 # Runtime threshold for classifying short jobs
-SMALL_JOB_CORE_LIMIT = 4  # Core limit for small jobs
-MEDIUM_JOB_CORE_LIMIT = 8  # Core limit for medium jobs
-DEFAULT_SERVER_COST = 10 
-EXCESS_CORES_PENALTY = 0.02
+def get_available_servers(sock, cores, memory, disk):
+    """Get first available server"""
+    send(sock, f"GETS Avail {cores} {memory} {disk}")
+    header = receive_line()
+    parts = header.split()
+    
+    if parts[0] != "DATA":
+        return []
+    
+    n = int(parts[1])
+    send(sock, "OK")
+    
+    available_servers = []
+    for _ in range(n):
+        line = receive_line()
+        parts = line.split()
+        
+        server_type = parts[0]
+        server_id = int(parts[1])
+        state = parts[2]
+        available_time = int(parts[3])
+        server_cores = int(parts[4])
+        server_memory = int(parts[5])
+        server_disk = int(parts[6])
+        
+        available_servers.append({
+            'type': server_type,
+            'id': server_id,
+            'state': state,
+            'available_time': available_time,
+            'cores': server_cores,
+            'memory': server_memory,
+            'disk': server_disk
+        })
+    
+    if n > 0:
+        send(sock, "OK")
+    
+    end = receive_line()
+    if end != ".":
+        raise RuntimeError(f"Expected '.', got '{end}'")
+    
+    return available_servers
 
-# Small jobs: Turnaround time optimization
-SMALL_JOB_FINISH_WEIGHT = 0.97
-SMALL_JOB_COST_WEIGHT = 0.03
-
-# Medium jobs: More balanced approach 
-MEDIUM_JOB_FINISH_WEIGHT = 0.6
-MEDIUM_JOB_COST_WEIGHT = 0.4
-
-# Large jobs: Focus on turnaround but maintain cost
-LARGE_JOB_FINISH_WEIGHT = 0.75
-LARGE_JOB_COST_WEIGHT = 0.25
-
-def find_best_server(submission_time, job_cores, job_memory, job_disk, est_runtime, servers, server_free_time):
-    best_server = None
-    best_score = float('inf')
-
+def find_first_capable(servers, cores, memory, disk):
+    """Find first capable server from the server list"""
     for server in servers:
         server_type = server[0]
         server_id = int(server[1])
         server_cores = int(server[4])
         server_memory = int(server[5])
         server_disk = int(server[6])
+        
+        if server_cores >= cores and server_memory >= memory and server_disk >= disk:
+            return server_type, server_id
+    
+    # No capable server found
+    return None, None
 
-        if server_cores >= job_cores and server_memory >= job_memory and server_disk >= job_disk:
-            free_time = server_free_time[(server_type, server_id)]
-            earliest_start = max(free_time, submission_time)
-            finish_time = earliest_start + est_runtime
-
-            # Get cost rate
-            cost_rate = server_costs.get(server_type, DEFAULT_SERVER_COST)
-            excess_cores = server_cores - job_cores
-
-            # Apply adaptive scoring based on job characteristics
-            if job_cores <= SMALL_JOB_CORE_LIMIT and est_runtime <= SHORT_THRESHOLD:
-                # Prioritize turnaround time
-                score = (SMALL_JOB_FINISH_WEIGHT * finish_time + 
-                        SMALL_JOB_COST_WEIGHT * cost_rate * est_runtime)
-            elif job_cores <= MEDIUM_JOB_CORE_LIMIT:
-                # Maintain balance in all metrics
-                score = (MEDIUM_JOB_FINISH_WEIGHT * finish_time + 
-                        MEDIUM_JOB_COST_WEIGHT * cost_rate * est_runtime)
-            else:
-                # Consider cost optimization
-                score = (LARGE_JOB_FINISH_WEIGHT * finish_time + 
-                        LARGE_JOB_COST_WEIGHT * cost_rate * est_runtime)
-
-            # Penalty for wasted resources
-            score += EXCESS_CORES_PENALTY * excess_cores * est_runtime
-
-            if score < best_score:
-                best_server = (server_type, server_id)
-                best_score = score
-
-    if best_server is not None:
-        return best_server[0], best_server[1], best_score
-
-    largest = max(servers, key=lambda x: int(x[4]))
-    return largest[0], int(largest[1]), float('inf')
-
+def find_best_server(sock, cores, memory, disk, servers):
+    """Find the best server using FAFC algorithm"""
+    # Get available servers for current job
+    available = get_available_servers(sock, cores, memory, disk)
+    
+    if available:
+        # Choose the first available server
+        chosen = available[0]
+        return chosen['type'], chosen['id']
+    
+    # No available servers, so pick the first capable server from the list
+    server_type, server_id = find_first_capable(servers, cores, memory, disk)
+    
+    if server_type is not None:
+        return server_type, server_id
+    
+    # No capable servers available, use largest server at last
+    return find_largest(servers)
 
 def schedule_loop(sock, servers):
-    server_free_time = {
-        (s[0], int(s[1])): 0
-        for s in servers
-    }
-
     send(sock, "REDY")
-    job_queue = [] 
 
     while True:
         message = receive_line()
+        
+        if not message:
+            # Empty message
+            print("Warning: Received empty message")
+            break
+            
         if message == "NONE":
             break
 
         parts = message.split()
+        if not parts:
+            print("Warning: Received message with no parts")
+            continue
+            
         code = parts[0]
 
         if code == "JOBN":
             job_id = parts[1]
-            sub_t = int(parts[2])
+            submission_time = int(parts[2])
             cores = int(parts[3])
-            mem = int(parts[4])
+            memory = int(parts[4])
             disk = int(parts[5])
-            est_rt = int(parts[6])
+            runtime = int(parts[6])
+            
+            if VERBOSE:
+                print(f"Job {job_id}: cores={cores}, mem={memory}, disk={disk}")
 
-            job_queue.append((sub_t, job_id, cores, mem, disk, est_rt))
-            job_queue.sort(key=lambda x: x[5]) 
-
-            while job_queue:
-                head = job_queue[0]
-                (h_sub, h_id, h_cores, h_mem, h_disk, h_rt) = head
-
-                s_type, s_id, finish_time = find_best_server(
-                    h_sub, h_cores, h_mem, h_disk, h_rt, servers, server_free_time
-                )
-
-                if finish_time < float('inf'):
-                    send(sock, f"SCHD {h_id} {s_type} {s_id}")
-                    ack = receive_line() 
-                    if ack != "OK":
-                        print(f"Error scheduling job {h_id}: {ack}")
-                        break
-
-                    server_free_time[(s_type, s_id)] = finish_time
-                    job_queue.pop(0)
-                    send(sock, "REDY")
-                    job_queue.sort(key=lambda x: x[5])
-                    continue
-                else:
-                    scheduled = False
-                    for idx in range(1, len(job_queue)):
-                        (s_sub, s_job_id, s_cores, s_mem, s_disk, s_rt) = job_queue[idx]
-                        s_type2, s_id2, finish2 = find_best_server(
-                            s_sub, s_cores, s_mem, s_disk, s_rt, servers, server_free_time
-                        )
-                        if finish2 < float('inf'):
-                            send(sock, f"SCHD {s_job_id} {s_type2} {s_id2}")
-                            ack2 = receive_line()
-                            if ack2 != "OK":
-                                print(f"Error scheduling job {s_job_id}: {ack2}")
-                                break
-
-                            server_free_time[(s_type2, s_id2)] = finish2
-                            job_queue.pop(idx)
-                            send(sock, "REDY")
-                            job_queue.sort(key=lambda x: x[5])
-                            scheduled = True
-                            break
-
-                    if not scheduled:
-                        break
+            # Find the best server 
+            server_type, server_id = find_best_server(
+                sock, cores, memory, disk, servers
+            )
+            
+            if VERBOSE:
+                print(f"Scheduling job {job_id} to {server_type} {server_id}")
+            
+            # Schedule the job
+            send(sock, f"SCHD {job_id} {server_type} {server_id}")
+            response = receive_line()
+            
+            if response == ".":
+                # Server rejected the scheduling
+                print(f"Error: Server is unable to schedule job {job_id} to {server_type} {server_id}")
+            elif response != "OK":
+                print(f"Unexpected response '{response}' for job {job_id}")
+            
+            send(sock, "REDY")
 
         elif code == "JCPL":
-            job_id = parts[1]
-            end_t = int(parts[2])
-            srv_t = parts[3]
-            srv_i = int(parts[4])
-
-            server_free_time[(srv_t, srv_i)] = end_t
-
-            job_queue.sort(key=lambda x: x[5])
-            while job_queue:
-                (h_sub, h_id, h_cores, h_mem, h_disk, h_rt) = job_queue[0]
-                s_type, s_id, finish_time = find_best_server(
-                    h_sub, h_cores, h_mem, h_disk, h_rt, servers, server_free_time
-                )
-                if finish_time < float('inf'):
-                    send(sock, f"SCHD {h_id} {s_type} {s_id}")
-                    ack3 = receive_line()
-                    if ack3 != "OK":
-                        print(f"Error scheduling job {h_id}: {ack3}")
-                        break
-
-                    server_free_time[(s_type, s_id)] = finish_time
-                    job_queue.pop(0)
-                    send(sock, "REDY")
-                    job_queue.sort(key=lambda x: x[5])
-                    continue
-                else:
-                    break
-
+            # Job completion ack
+            send(sock, "REDY")
+            
+        elif code == "ERR":
+            # Handle error messages
+            print(f"Received error: {message}")
             send(sock, "REDY")
 
         else:
+            # Handle any other message 
+            print(f"Unknown message type: {message}")
             send(sock, "REDY")
 
-    send(sock, "QUIT")
-    response = receive_line()
-    if response != "QUIT":
-        raise RuntimeError(f"QUIT failed, got '{response}'")
-    sock.close()
+    quit_client(sock)
 
 def quit_client(sock):
     send(sock, "QUIT")
     response = receive_line()
     if response != "QUIT":
-        raise RuntimeError(f"QUIT failed, got '{response}'")
+        print(f"Warning: Expected QUIT, got '{response}'")
     sock.close()
 
 if __name__ == "__main__":
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(30.0)
+    sock.settimeout(10.0)
     sock.connect((HOST, PORT))
     sock_file = sock.makefile('r')  
 
@@ -252,6 +219,9 @@ if __name__ == "__main__":
 
     servers = get_all_servers(sock)
     if VERBOSE:
-        print(f"Scheduling...\n")
+        print(f"\nServer Configuration:")
+        for i, s in enumerate(servers):
+            print(f"  [{i}] {s[0]} {s[1]}: cores={s[4]}, memory={s[5]}, disk={s[6]}")
+        print(f"\nScheduling...\n")
 
     schedule_loop(sock, servers)
