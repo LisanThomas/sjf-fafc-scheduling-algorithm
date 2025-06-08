@@ -3,7 +3,7 @@ import socket
 BUF_SIZE = 8192
 PORT = 58493
 HOST = "localhost"     
-AUTH_NAME = "Lisan Thomas"         
+AUTH = "Lisan Thomas"         
 VERBOSE = True
 
 DEFAULT_SOCKET_TIMEOUT = 10.0
@@ -32,7 +32,7 @@ def handshake(sock):
     response = receive_line()
     if response != "OK":
         raise RuntimeError(f"Handshake HELO failed, got '{response}'")
-    send(sock, f"AUTH {AUTH_NAME}")
+    send(sock, f"AUTH {AUTH}")
     response = receive_line()
     if response != "OK":
         raise RuntimeError(f"Handshake AUTH failed, got '{response}'")
